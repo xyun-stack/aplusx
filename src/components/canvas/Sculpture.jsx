@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { PerspectiveCamera, Environment } from '@react-three/drei'
 import { EffectComposer, Bloom } from '@react-three/postprocessing'
@@ -176,10 +176,115 @@ export function Sculpture({ scrollRef }) {
   const core = useRef() // + silhouette
   const globe = useRef() // lat/lon wireframe
   const state = useRef({ px: 0, py: 0, pz: 0, rY: 0, k: 1 })
+  const hover = useRef(0) // 0..1 — proximity to globe in screen space
+  const ptr = useRef({ x: 0, y: 0 }) // window-level NDC pointer (canvas is pointer-events:none)
+  const drag = useRef({ active: false, lastX: 0, lastY: 0, vx: 0, vy: 0, yaw: 0, pitch: 0 })
   const { g: geoPlus, edges: edgesPlus } = useMemo(plusGeo, [])
   const earthGeo = useMemo(() => earthSphereGeometry(2.0, 5600), [])
 
-  useFrame(({ clock, pointer }) => {
+  // Custom shader material — one shader handles the whole point cloud. Uniforms
+  // push cursor direction + hover into GPU, so every point reacts per-frame
+  // without CPU attribute rewrites. Lifts + brightens the hemisphere facing
+  // the cursor like sunrise sweeping over a digital globe.
+  const earthMaterial = useMemo(() => {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uHover: { value: 0 },
+        uDir: { value: new THREE.Vector3(0, 0, 1) },
+        uSize: { value: 0.05 },
+        uPixelRatio: { value: typeof window !== 'undefined' ? window.devicePixelRatio : 1 },
+      },
+      vertexShader: /* glsl */ `
+        uniform float uHover;
+        uniform vec3 uDir;
+        uniform float uSize;
+        uniform float uPixelRatio;
+        attribute vec3 color;
+        varying vec3 vColor;
+        varying float vFocus;
+        void main() {
+          vec3 n = normalize(position);
+          float alignment = max(0.0, dot(n, uDir));
+          // Sharper falloff → focused spotlight, not diffuse wash
+          float focus = pow(alignment, 5.0) * uHover;
+          // Radial swell — near-cursor hemisphere subtly lifts outward
+          vec3 displaced = position + n * (focus * 0.12);
+          vec4 mv = modelViewMatrix * vec4(displaced, 1.0);
+          gl_Position = projectionMatrix * mv;
+          // Crisper, larger dots at the focal point
+          float sizeMul = 1.0 + focus * 1.2;
+          gl_PointSize = uSize * sizeMul * (350.0 * uPixelRatio / -mv.z);
+          vColor = color;
+          vFocus = focus;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vColor;
+        varying float vFocus;
+        void main() {
+          vec2 c = gl_PointCoord - vec2(0.5);
+          float d = length(c);
+          if (d > 0.5) discard;
+          float edge = smoothstep(0.5, 0.38, d);
+          // Interaction fades each point toward pure white — no color added,
+          // just luminance. Unfocused points retain their earth colors.
+          vec3 lit = mix(vColor, vec3(1.0), clamp(vFocus * 0.95, 0.0, 1.0));
+          float alpha = (0.78 + vFocus * 0.22) * edge;
+          gl_FragColor = vec4(lit, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+    })
+  }, [])
+
+  // Canvas container has pointer-events:none, so we read pointer from window.
+  // pointermove → NDC for the Dawn Sweep shader. pointerdown while near the
+  // globe → begin drag-rotation. Subsequent moves accumulate yaw/pitch.
+  useEffect(() => {
+    const onMove = (e) => {
+      ptr.current.x = (e.clientX / window.innerWidth) * 2 - 1
+      ptr.current.y = -(e.clientY / window.innerHeight) * 2 + 1
+      const d = drag.current
+      if (d.active) {
+        const dxPx = e.clientX - d.lastX
+        const dyPx = e.clientY - d.lastY
+        d.lastX = e.clientX
+        d.lastY = e.clientY
+        const PX_TO_RAD = 0.006
+        d.vx = dxPx * PX_TO_RAD
+        d.vy = dyPx * PX_TO_RAD
+        d.yaw += d.vx
+        d.pitch += d.vy
+      }
+    }
+    const onDown = (e) => {
+      // only grab when cursor is already within the globe's proximity zone
+      if (hover.current < 0.15) return
+      drag.current.active = true
+      drag.current.lastX = e.clientX
+      drag.current.lastY = e.clientY
+      drag.current.vx = 0
+      drag.current.vy = 0
+      document.documentElement.classList.add('is-grabbing')
+    }
+    const onUp = () => {
+      drag.current.active = false
+      document.documentElement.classList.remove('is-grabbing')
+    }
+    window.addEventListener('pointermove', onMove, { passive: true })
+    window.addEventListener('pointerdown', onDown)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+  }, [])
+
+  useFrame(({ clock, camera }) => {
     const s = Math.max(0, Math.min(1, scrollRef?.current ?? 0))
     const target = getPose(s)
     const cur = state.current
@@ -192,13 +297,14 @@ export function Sculpture({ scrollRef }) {
 
     const t = clock.elapsedTime
     const breathe = 1 + Math.sin(t * 0.6) * 0.01
+    const pointer = ptr.current
 
     if (orbit.current) {
       const X_OFFSET = 0.9 // nudge the whole sculpture to the right
       const GLOBAL_SCALE = 0.7 // shrink entire sculpture 30%
-      orbit.current.position.set(cur.px + X_OFFSET + pointer.x * 0.12, cur.py + pointer.y * 0.08, cur.pz)
+      orbit.current.position.set(cur.px + X_OFFSET, cur.py, cur.pz)
       orbit.current.rotation.y = cur.rY * 0.25 + Math.sin(t * 0.1) * 0.08
-      orbit.current.rotation.x = pointer.y * 0.06
+      orbit.current.rotation.x = 0
       orbit.current.scale.setScalar(cur.k * breathe * GLOBAL_SCALE)
     }
 
@@ -208,10 +314,55 @@ export function Sculpture({ scrollRef }) {
       core.current.rotation.z = Math.PI / 4
     }
 
-    // Digital earth — slow rotation on Y + gentle axial wobble
+    // Cursor proximity to globe — measured in NDC (screen space).
+    let dx = 0,
+      dy = 0
+    if (orbit.current) {
+      const v = orbit.current.position.clone().project(camera)
+      dx = pointer.x - v.x
+      dy = pointer.y - v.y
+      const d = Math.hypot(dx, dy)
+      const THRESH = 0.42 // NDC radius considered "near"
+      const targetHover = Math.max(0, Math.min(1, 1 - d / THRESH))
+      hover.current += (targetHover - hover.current) * 0.12
+    }
+    const h = hover.current
+
+    // Rotation — user-driven yaw/pitch with momentum + idle auto-spin.
     if (globe.current) {
-      globe.current.rotation.y = t * 0.08
-      globe.current.rotation.x = 0.24 + Math.sin(t * 0.2) * 0.04
+      const d = drag.current
+      if (!d.active) {
+        d.yaw += d.vx
+        d.pitch += d.vy
+        d.vx *= 0.92
+        d.vy *= 0.92
+        d.yaw += 0.00133
+      }
+      const MAX_PITCH = 1.05
+      if (d.pitch > MAX_PITCH) d.pitch = MAX_PITCH
+      if (d.pitch < -MAX_PITCH) d.pitch = -MAX_PITCH
+      globe.current.rotation.y = d.yaw
+      globe.current.rotation.x = 0.24 + d.pitch + Math.sin(t * 0.2) * 0.04 * (d.active ? 0 : 1)
+    }
+
+    // Dawn Sweep — pass the cursor's 3D direction (in globe-local space) + hover
+    // amount to the earth shader.
+    if (globe.current && earthMaterial) {
+      const globeWorld = new THREE.Vector3()
+      globe.current.getWorldPosition(globeWorld)
+      const toCam = camera.position.clone().sub(globeWorld).normalize()
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion)
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion)
+      const STRENGTH = 1.4
+      const worldDir = toCam
+        .add(right.multiplyScalar(dx * STRENGTH))
+        .add(up.multiplyScalar(dy * STRENGTH))
+        .normalize()
+      const q = new THREE.Quaternion()
+      globe.current.getWorldQuaternion(q)
+      const localDir = worldDir.applyQuaternion(q.invert())
+      earthMaterial.uniforms.uDir.value.copy(localDir)
+      earthMaterial.uniforms.uHover.value = h
     }
   })
 
@@ -252,11 +403,9 @@ export function Sculpture({ scrollRef }) {
           </lineSegments>
         </group>
 
-        {/* Digital earth — points only */}
+        {/* Digital earth — points driven by a custom shader (Dawn Sweep) */}
         <group ref={globe}>
-          <points geometry={earthGeo}>
-            <pointsMaterial size={0.05} vertexColors transparent opacity={0.78} sizeAttenuation depthWrite={false} />
-          </points>
+          <points geometry={earthGeo} material={earthMaterial} />
         </group>
       </group>
 
